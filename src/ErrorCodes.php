@@ -19,4 +19,8 @@ final class ErrorCodes
     public const EXTERNAL_PROVIDER_FAILURE = 1014;
     public const SANDBOX_DAILY_LIMIT = 1015;
     public const SANDBOX_DISABLED = 1016;
+    /** Monitoramento: o saldo não cobre o mês dos CNPJs novos (402). Nada foi incluído. */
+    public const MONITORING_INSUFFICIENT_CREDITS = 1024;
+    /** Monitoramento: o plano gratuito acompanha até 10 CNPJs (402). Nada foi incluído. */
+    public const MONITORING_FREE_PLAN_LIMIT = 1025;
 }

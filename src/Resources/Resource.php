@@ -21,4 +21,9 @@ abstract class Resource
     {
         return $this->client->request('POST', $path, $body);
     }
+
+    protected function delete(string $path): void
+    {
+        $this->client->request('DELETE', $path);
+    }
 }

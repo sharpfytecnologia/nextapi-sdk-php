@@ -25,7 +25,7 @@ use Sharpfy\NextApi\Resources;
  */
 final class NextApiClient
 {
-    public const VERSION = '0.2.0';
+    public const VERSION = '0.3.0';
     public const DEFAULT_BASE_URL = 'https://api.nextapi.com.br';
     private const RETRYABLE = [429, 502, 503, 504];
 
@@ -42,6 +42,7 @@ final class NextApiClient
     public readonly Resources\Municipios $municipios;
     public readonly Resources\Mercado $mercado;
     public readonly Resources\Creditos $creditos;
+    public readonly Resources\Monitoramentos $monitoramentos;
 
     private readonly \Closure $key;
     private readonly string $userAgent;
@@ -92,6 +93,7 @@ final class NextApiClient
         $this->municipios = new Resources\Municipios($this);
         $this->mercado = new Resources\Mercado($this);
         $this->creditos = new Resources\Creditos($this);
+        $this->monitoramentos = new Resources\Monitoramentos($this);
     }
 
     public function __debugInfo(): array
@@ -188,8 +190,8 @@ final class NextApiClient
 
         $class = match (true) {
             in_array($code, [ErrorCodes::TOKEN_NOT_PROVIDED, ErrorCodes::TOKEN_INVALID, ErrorCodes::SANDBOX_DISABLED], true) => NextApiAuthenticationException::class,
-            in_array($code, [ErrorCodes::MISSING_CREDITS, ErrorCodes::LIVE_SEARCH_MISSING_CREDITS], true) => NextApiInsufficientCreditsException::class,
-            in_array($code, [ErrorCodes::REQUIRES_PAID_PLAN, ErrorCodes::LIVE_SEARCH_NOT_ALLOWED], true) => NextApiPaidPlanRequiredException::class,
+            in_array($code, [ErrorCodes::MISSING_CREDITS, ErrorCodes::LIVE_SEARCH_MISSING_CREDITS, ErrorCodes::MONITORING_INSUFFICIENT_CREDITS], true) => NextApiInsufficientCreditsException::class,
+            in_array($code, [ErrorCodes::REQUIRES_PAID_PLAN, ErrorCodes::LIVE_SEARCH_NOT_ALLOWED, ErrorCodes::MONITORING_FREE_PLAN_LIMIT], true) => NextApiPaidPlanRequiredException::class,
             $status === 401, $status === 403 => NextApiAuthenticationException::class,
             $status === 404 => NextApiNotFoundException::class,
             $status === 429 => NextApiRateLimitException::class,

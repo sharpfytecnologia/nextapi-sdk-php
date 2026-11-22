@@ -105,7 +105,7 @@ check('appInfo é filtrado antes dos cabeçalhos', function () use ($contract) {
 
 foreach ($contract['cases'] as $c) {
     check('contrato: ' . $c['id'], function () use ($c) {
-        $fake = new Fake(static fn () => ok($c['response']));
+        $fake = new Fake(static fn () => ($c['status'] ?? 200) === 204 ? [204, [], ''] : ok($c['response']));
         $result = invoke(client($fake), $c['call'] ?? $c['id'], $c['args']);
         same(1, count($fake->seen), 'requisições');
         $r = $fake->seen[0];
@@ -134,7 +134,7 @@ foreach ($contract['cases'] as $c) {
         } else {
             same(null, $r['body'], 'corpo');
         }
-        same($c['response'], $result, 'resposta');
+        same($c['response'] ?? null, $result, 'resposta');
     });
 }
 
