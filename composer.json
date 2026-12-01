@@ -1,6 +1,6 @@
 {
   "name": "sharpfy/nextapi",
-  "description": "SDK oficial da NextAPI para PHP: CNPJ (inclusive alfanumérico), CEP, sócios e mercado. Sem dependências.",
+  "description": "SDK oficial da NextAPI para PHP: CNPJ (inclusive alfanumérico), CEP, sócios, mercado, monitoramento e lotes assíncronos. Sem dependências.",
   "type": "library",
   "license": "MIT",
   "keywords": [

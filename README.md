@@ -1,6 +1,6 @@
 # NextAPI para PHP (`sharpfy/nextapi`)
 
-SDK oficial da [NextAPI](https://nextapi.com.br) para PHP 8.2+: CNPJ (inclusive alfanumérico), Simples Nacional, inscrições estaduais, conformidade, sócios, CEP com busca geográfica, pesquisa de empresas, localidades, mercado e créditos. Sem dependências além das extensões `curl` e `json`. As respostas são arrays associativos.
+SDK oficial da [NextAPI](https://nextapi.com.br) para PHP 8.2+: CNPJ (inclusive alfanumérico), Simples Nacional, inscrições estaduais, conformidade, sócios, CEP com busca geográfica, pesquisa de empresas, localidades, mercado, créditos, monitoramento e lotes assíncronos de até 10.000 CNPJs. Sem dependências além das extensões `curl` e `json`. As respostas são arrays associativos.
 
 ## Requisitos
 
@@ -58,9 +58,9 @@ $nextapi = new NextApiClient(
 | `apiKey` | `NEXTAPI_KEY` | Chave de API; o prefixo define o ambiente (`$nextapi->environment`) |
 | `baseUrl` | `https://api.nextapi.com.br` | Endereço da API |
 | `timeout` | 30.0 | Tempo limite de cada tentativa, em segundos |
-| `maxRetries` | 2 | Novas tentativas em falha transitória, só em GET |
+| `maxRetries` | 2 | Novas tentativas em falha transitória, só em GET (e na criação de lote assíncrono com Idempotency-Key) |
 | `appInfo` | — | Nome e versão da sua aplicação, nos cabeçalhos |
-| `transport` | `CurlTransport` | Transporte HTTP próprio (proxy, testes) |
+| `transport` | `CurlTransport` | Transporte HTTP próprio (proxy, testes); implemente também `StreamingTransport` para o download do resultado dos lotes não passar pela memória |
 
 ### Laravel
 
@@ -96,7 +96,7 @@ $conformidade = $nextapi->cnpj->obterConformidade('11222333000181'); // sançõe
 $alfanumerico = $nextapi->cnpj->consultar('12.ABC.345/01DE-35');
 ```
 
-### Lotes (até 100 CNPJs)
+### Lotes síncronos (até 100 CNPJs)
 
 ```php
 $lote = $nextapi->cnpj->consultarLote(['11222333000181', '45997418000153']); // 1 crédito por CNPJ encontrado
@@ -184,34 +184,136 @@ while (true) {
 }
 ```
 
+### Lotes assíncronos (até 10.000 CNPJs)
+
+Para listas grandes, o lote assíncrono responde na hora com um job e processa em segundo plano. Na base local
+(`criarLote`) são até 10.000 CNPJs, a 1 crédito por CNPJ encontrado; em tempo real (`criarLoteTempoReal`), até 500,
+ao preço da consulta em tempo real. Não encontrado, inválido e erro não custam. CNPJ inválido na lista vira item
+`invalido`, sem derrubar o job. Planos pagos; no sandbox, até 100 CNPJs e sem custo.
+
+```php
+// Por lista. Com Idempotency-Key, repetir a criação devolve o mesmo job (e o SDK pode repeti-la sozinho numa falha).
+$job = $nextapi->cnpj->criarLote($todos, referencia: 'pedido-42', gerarIdempotencyKey: true);
+
+// Por CSV de uma coluna (até 5 MB), em tempo real, aceitando dado local de até 7 dias.
+// O arquivo pode ser o conteúdo (string), um stream aberto ou o caminho, como SplFileInfo.
+$jobRt = $nextapi->cnpj->criarLoteTempoRealCsv(new SplFileInfo('cnpjs.csv'), toleranceDays: 7, permitirParcial: true);
+
+// Espera o fim consultando o job, com intervalo crescente (o recomendado em produção é o webhook job.*).
+$fim = $nextapi->jobs->aguardar(
+    $job['id'],
+    timeout: 600.0, // segundos
+    aoAtualizar: function (array $j): void {
+        echo $j['estado'], ' ', $j['itens']['processados'] ?? 0, '/', $j['itens']['total'] ?? '?', PHP_EOL;
+    },
+);
+echo $fim['estado'], ' ', $fim['custoRealizado'] ?? 0, ' créditos', PHP_EOL; // concluido, concluido_parcial, falhou ou cancelado
+
+// Itens página a página (um Generator), sem montar tudo em memória.
+foreach ($nextapi->jobs->iterarItens($job['id'], situacao: 'ok') as $item) {
+    echo $item['cnpj'], PHP_EOL;
+}
+
+// Ou o arquivo inteiro (jsonl ou csv), em streaming direto para o disco. Devolve os bytes gravados.
+$bytes = $nextapi->jobs->baixarResultado($job['id'], formato: 'csv', destino: 'resultado.csv');
+
+$recentes = $nextapi->jobs->listar(estado: 'processando');
+$nextapi->jobs->cancelar($job['id']); // o que já rodou continua cobrado e disponível
+```
+
+Estados do job: `recebido`, `processando`, `pausado_saldo` (o saldo acabou; retoma sozinho quando houver crédito, por
+até 7 dias), `pausado_bloqueio`, e os finais `concluido`, `concluido_parcial`, `falhou` e `cancelado`
+(`Sharpfy\NextApi\Resources\Jobs::ESTADOS_FINAIS`). O resultado fica disponível por 7 dias depois do fim; depois disso
+`iterarItens` e `baixarResultado` dão `NextApiNotFoundException` (410, código 1035) e `jobs->obter` continua trazendo
+o resumo.
+
+`baixarResultado` grava num caminho (o arquivo só é criado quando a resposta dá certo, e é apagado se o download cair
+no meio) ou num recurso de stream aberto para escrita (`destino: $stream`). Sem `destino`, devolve um stream
+`php://temp` já no começo (em memória até 2 MB, depois em arquivo temporário). Para `aguardar` parar antes, faça o
+`aoAtualizar` devolver `false`: ele devolve o job daquele momento.
+
+### Webhooks
+
+Configure um endereço no portal para receber os avisos do monitoramento e dos lotes (`job.concluido`,
+`job.concluido_parcial`, `job.pausado`, `job.falhou`, `job.cancelado`). Cada aviso vem assinado no cabeçalho
+`X-Nextapi-Signature` (`Webhooks::SIGNATURE_HEADER`); confira antes de confiar no conteúdo, com o corpo **cru**, como
+chegou:
+
+```php
+use Sharpfy\NextApi\Webhooks;
+
+function receberAviso(string $corpoCru, ?string $assinatura): int
+{
+    $valido = Webhooks::verificarAssinatura($corpoCru, $assinatura, (string) getenv('NEXTAPI_WEBHOOK_SECRET'));
+    if (!$valido) {
+        return 400;
+    }
+    $aviso = json_decode($corpoCru, true);
+    echo $aviso['tipo'], PHP_EOL; // ex.: job.concluido
+    return 200;
+}
+
+// No endpoint: http_response_code(receberAviso(file_get_contents('php://input'), $_SERVER['HTTP_X_NEXTAPI_SIGNATURE'] ?? null));
+```
+
+A assinatura vale por 5 minutos (`toleranciaSegundos` muda isso). Na troca de segredo, a NextAPI assina com o novo e o
+anterior, e qualquer um serve; durante a sua própria troca, passe os dois segredos num array. Os avisos podem chegar
+repetidos: deduplique pelo id do evento.
+
+## Limites de requisição
+
+Cada plano tem um limite de chamadas por minuto (janela móvel de 60 s); o sandbox tem também um teto diário. Toda
+resposta traz os cabeçalhos `X-RateLimit-*`, e o cliente guarda os da última resposta em `$nextapi->rateLimit()`
+(as exceções trazem os seus em `$e->rateLimit`):
+
+```php
+$nextapi->creditos->consultar();
+$limite = $nextapi->rateLimit(); // RateLimitInfo, ou null se a API não informou
+if ($limite !== null && $limite->remaining === 0) {
+    sleep($limite->reset); // segundos até abrir a próxima vaga
+}
+echo $limite?->limit, ' ', $limite?->remaining, ' ', $limite?->limitDay, ' ', $limite?->remainingDay, PHP_EOL; // os dois últimos, só no sandbox
+```
+
+Num 429, o SDK espera o `Retry-After` e repete a leitura sozinho, desde que a espera caiba em 60 s. O limite diário do
+sandbox (código 1015) só volta à meia-noite de Brasília: esse não é repetido, e a exceção sobe com o tempo de espera em
+`retryAfter` (segundos).
+
 ## Erros
 
 Toda falha vira uma exceção do SDK; a classe diz o que fazer, e o código detalha.
 
 | Classe | Quando | Status / código | O que fazer |
 |---|---|---|---|
-| `NextApiAuthenticationException` | Chave ausente, inválida ou revogada | 401 / 1002, 400 / 1001 | Confira a chave e o ambiente |
-| `NextApiInsufficientCreditsException` | Créditos do período acabaram, ou o saldo não cobre o mês dos CNPJs monitorados | 405 / 1004, 1006; 402 / 1024 | Aguarde a renovação ou compre créditos avulsos |
-| `NextApiPaidPlanRequiredException` | Recurso exige plano pago, ou passou de 10 CNPJs monitorados no plano gratuito | 405 / 1012, 1005; 402 / 1025 | Mude de plano |
-| `NextApiNotFoundException` | CNPJ, CEP ou município não existe | 404 / 1000 | Trate como resultado, não como falha |
-| `NextApiValidationException` | Entrada recusada pela API ou pelo SDK | 400 / 1007, ou status 0 | Corrija a entrada; não repita |
-| `NextApiRateLimitException` | Limite de requisições por minuto | 429 / 1003 | Já repetido sozinho; diminua o ritmo |
+| `NextApiAuthenticationException` | Chave ausente, inválida ou revogada; sandbox desligado | 401 / 1002, 400 / 1001, 1016 | Confira a chave e o ambiente |
+| `NextApiAccountSuspendedException` | Conta suspensa: assinatura em atraso, ou plano suspenso pelo suporte. Subclasse de `NextApiAuthenticationException` | 403 / 1026, 1027 | Regularize em `actionUrl` |
+| `NextApiInsufficientCreditsException` | Créditos acabaram, ou o saldo não cobre o mês dos CNPJs monitorados ou a estimativa do lote | 405 / 1004; 400 / 1006; 402 / 1024, 1031 | Compre créditos em `actionUrl`, ou use `permitirParcial` no lote |
+| `NextApiPaidPlanRequiredException` | Recurso exige plano pago, ou passou de 10 CNPJs monitorados no plano gratuito | 405 / 1012; 400 / 1005; 402 / 1025 | Mude de plano |
+| `NextApiNotFoundException` | CNPJ, CEP, município ou job não existe; resultado do job expirado | 404 / 1000; 410 / 1035 | Trate como resultado, não como falha |
+| `NextApiValidationException` | Entrada recusada pela API ou pelo SDK | 400 / 1007, 1028, 1033; 413 / 1029, 1030; ou status 0 | Corrija a entrada; não repita |
+| `NextApiConflictException` | Jobs demais em andamento, job já terminado, Idempotency-Key reutilizada com outro corpo | 409 / 1032, 1034, 1036 | Espere um job terminar ou use outra chave |
+| `NextApiRateLimitException` | Limite por minuto, ou o diário do sandbox | 429 / 1003, 1015 | O 1003 já foi repetido; diminua o ritmo. O 1015 volta à meia-noite |
 | `NextApiServerException` | Falha da API ou do provedor externo | 5xx / 1014, 9999 | 503 é repetido sozinho; persistindo, fale com o suporte |
 | `NextApiConnectionException` | Rede, tempo esgotado ou redirecionamento | status 0 | Verifique a conexão; GETs já foram repetidos |
+| `NextApiTimeoutException` | `jobs->aguardar` passou do tempo-limite (o job continua rodando) | status 0 | Aguarde mais ou use o webhook |
 
-Todas trazem o status HTTP, o código da API, a mensagem, o corpo da resposta e o **request id**. Ao falar com o
-suporte, mande o request id: ele localiza a requisição nos nossos logs.
+Todas trazem o status HTTP, o código da API (constantes em `Sharpfy\NextApi\ErrorCodes`), a mensagem, o corpo da
+resposta, o **request id**, os limites da resposta (`rateLimit`) e, quando o problema se resolve no portal (créditos,
+plano, pagamento em atraso), o link em `actionUrl`. Ao falar com o suporte, mande o request id: ele localiza a
+requisição nos nossos logs.
 
 ```php
-use Sharpfy\NextApi\Exceptions\{NextApiException, NextApiNotFoundException,
+use Sharpfy\NextApi\Exceptions\{NextApiException, NextApiNotFoundException, NextApiAccountSuspendedException,
     NextApiInsufficientCreditsException, NextApiRateLimitException};
 
 try {
     $empresa = $nextapi->cnpj->consultar($cnpj);
 } catch (NextApiNotFoundException) {
     $empresa = null;
+} catch (NextApiAccountSuspendedException $e) {
+    $log->warning("conta suspensa: regularize em {$e->actionUrl}");
 } catch (NextApiInsufficientCreditsException $e) {
-    $log->warning("sem créditos ({$e->requestId})");
+    $log->warning("sem créditos: {$e->actionUrl} ({$e->requestId})");
 } catch (NextApiRateLimitException $e) {
     usleep((int) (($e->retryAfter ?? 5) * 1_000_000));
 } catch (NextApiException $e) { // qualquer outra falha do SDK
@@ -219,21 +321,25 @@ try {
 }
 ```
 
-As exceções trazem `status`, `apiCode`, `body`, `requestId` e `retryAfter` (segundos). Os códigos estão em
-`Sharpfy\NextApi\ErrorCodes`.
+As exceções trazem `status`, `apiCode`, `body`, `requestId`, `retryAfter` (segundos), `actionUrl` e `rateLimit`.
 
 ## Comportamento
 
-**Novas tentativas.** Só requisições `GET` são repetidas, e só em falha transitória: `429`, `502`, `503`, `504` e
-erro de rede. O cliente respeita o `Retry-After` da resposta (até 60 s); sem ele, espera de 0,5 s a 8 s, com
-crescimento exponencial e variação aleatória. Os lotes (`POST`) **nunca** são repetidos sozinhos, porque consomem
-créditos: numa falha, decida você se repete. O padrão é 2 novas tentativas; `maxRetries: 0` desliga.
+**Novas tentativas.** Só leituras (`GET`) e a criação de lote assíncrono **com Idempotency-Key** são repetidas, e só
+em falha transitória: `429`, `502`, `503`, `504` e erro de rede. Toda tentativa leva a mesma Idempotency-Key. O
+cliente respeita o `Retry-After` da resposta, se couber em 60 s; acima disso (o limite diário do sandbox) a exceção
+sobe na hora. Sem `Retry-After`, espera de 0,5 s a 8 s, com crescimento exponencial e variação aleatória. Os lotes
+síncronos, o monitoramento, o cancelamento de job e a criação de lote sem Idempotency-Key **nunca** são repetidos
+sozinhos, porque cobram ou mudam estado: numa falha, decida você se repete. O padrão é 2 novas tentativas;
+`maxRetries: 0` desliga.
 
-**Tempo limite.** `timeout` por tentativa (padrão 30 s). Com novas tentativas, o tempo total pode passar disso.
+**Tempo limite.** `timeout` por tentativa (padrão 30 s). Com novas tentativas, o tempo total pode passar disso. No
+`jobs->baixarResultado`, vale até a resposta começar: o arquivo pode levar mais tempo para chegar. O download só é
+repetido enquanto nenhum byte foi gravado no destino.
 
 **Validação local.** Entrada que a API recusaria com certeza nem sai do processo: vira
 `NextApiValidationException` (status 0) antes da requisição. É o caso de CNPJ com tamanho ou dígitos verificadores errados,
-lote vazio ou acima de 100, CEP sem 8 dígitos, raio menor ou igual a zero e latitude ou longitude fora da faixa.
+lote vazio ou acima de 100 (10.000 no assíncrono), id de job que não é UUID, CEP sem 8 dígitos, raio menor ou igual a zero e latitude ou longitude fora da faixa.
 CNPJ e CEP aceitam pontuação (`11.222.333/0001-81`, `01001-000`).
 
 **CNPJ alfanumérico.** O formato novo da Receita (IN RFB 2.229/2024, a partir de julho de 2026) é aceito em todos os
@@ -248,7 +354,8 @@ redirecionamento, para a chave nunca ir para outro host, e só aceita `https` no
 medirmos o uso de cada versão; não carregam dado do seu negócio. O `appInfo` passa por um filtro: só
 `A-Za-z0-9._/@+-`, até 64 caracteres.
 
-**Reuso.** Crie um cliente por processo e reutilize (no Laravel, como singleton). Ele não guarda estado entre chamadas.
+**Reuso.** Crie um cliente por processo e reutilize (no Laravel, como singleton). O único estado guardado é o
+`rateLimit()` da última resposta.
 
 ## Sandbox
 
@@ -265,8 +372,8 @@ gastar nada:
 | `99999996000158` | 405 / 1012, exige plano pago |
 | `99999997000100` | 401 / 1002, chave inválida |
 
-O sandbox tem limite próprio de requisições por minuto e por dia, e os dados vêm de um subconjunto real: um CNPJ ou
-CEP pode existir em produção e não no sandbox.
+O sandbox tem limite próprio de requisições por minuto e por dia (429 / 1015 quando o diário acaba, até a meia-noite de
+Brasília), e os dados vêm de um subconjunto real: um CNPJ ou CEP pode existir em produção e não no sandbox.
 
 ## Testes
 

@@ -81,6 +81,35 @@ final class Input
         return array_map(static fn ($c) => self::cnpj((string) $c), array_values($cnpjs));
     }
 
+    /** Maior lote assíncrono aceito pela API (base local). O de tempo real é menor e a API informa o limite (413). */
+    public const MAX_ASYNC_BATCH = 10_000;
+
+    /**
+     * Lote assíncrono: a lista vai como veio; CNPJ ruim vira item `invalido` na API, sem derrubar o job.
+     *
+     * @param list<string> $cnpjs @return list<string>
+     */
+    public static function asyncBatch(array $cnpjs): array
+    {
+        if ($cnpjs === []) {
+            throw new NextApiValidationException('Informe ao menos um CNPJ.');
+        }
+        if (count($cnpjs) > self::MAX_ASYNC_BATCH) {
+            throw new NextApiValidationException('O lote assíncrono aceita até ' . self::MAX_ASYNC_BATCH . ' CNPJs; vieram ' . count($cnpjs) . '.');
+        }
+        return array_map(static fn ($c) => (string) $c, array_values($cnpjs));
+    }
+
+    /** Id de job: um UUID, que vai em minúsculas no caminho. */
+    public static function jobId(string $id): string
+    {
+        $v = trim($id);
+        if (!preg_match('/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/D', $v)) {
+            throw new NextApiValidationException("Id de job inválido: \"{$id}\". Use o id devolvido na criação (UUID).");
+        }
+        return strtolower($v);
+    }
+
     /** Query string sem os valores ausentes, na ordem informada; booleanos como true/false. */
     public static function query(array $params): string
     {

@@ -1,4 +1,4 @@
-# Fora do pacote baixado pelo Composer (dist): só src/, README, LICENSE e composer.json.
+# Fora do pacote baixado pelo Composer (dist): só src/, README, CHANGELOG, LICENSE e composer.json.
 /tests export-ignore
 /contract export-ignore
 /readmecheck export-ignore
